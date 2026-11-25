@@ -10,6 +10,7 @@ const storage = require('./lib/storage');
 const youtube = require('./lib/youtube');
 const pipeline = require('./lib/pipeline');
 const disk = require('./lib/disk');
+const storageGuard = require('./lib/storage-guard');
 const providers = require('./lib/providers');
 const animation = require('./lib/animation');
 const daily = require('./lib/daily');
@@ -133,8 +134,21 @@ function cleanText(s, max) {
 }
 
 /** Saves a validated video request and queues it. Shared by the dashboard and the daily job. */
+/**
+ * Removes the local folder of one video after its other copy is confirmed (cloud or YouTube).
+ * The database record stays, so the video still shows in the Videos tab and plays from the cloud copy.
+ */
+function removeLocalVideo(v) {
+  const freed = storageGuard.removeLocalCopy(pipeline.VIDEOS_DIR, v.id);
+  v.localRemoved = true;
+  store.saveVideo(v);
+  console.log(`[storage] removed the local copy of video ${v.id} (cloud or YouTube copy kept)`);
+  return freed;
+}
+
 function createJob(input) {
-  disk.assertRoom(pipeline.VIDEOS_DIR); // 507 with a clear message when the volume is full
+  // At 80% full, old safe videos are cleaned up first. Still too little room: a clear 507 and no job is queued.
+  storageGuard.ensureRoomForJob({ videosDir: pipeline.VIDEOS_DIR, videos: store.listVideos(), usageFn: storageGuard.usage, removeLocal: removeLocalVideo });
   const id = newId(6);
   const v = store.saveVideo({ id, ...input, status: 'queued', progress: 0, stage: 'Queued', createdAt: new Date().toISOString(), warnings: [], error: null, scenes: [] });
   pipeline.enqueue(id);
@@ -420,6 +434,25 @@ async function handleApi(req, res, url) {
     usageCache = null;
     return json(res, r.ok ? 200 : 502, r);
   }
+  // Storage monitor for the Videos tab: total, used and free space, the warning level, and what cleanup could remove.
+  if (method === 'GET' && p === '/api/storage/monitor') {
+    return json(res, 200, { monitor: storageGuard.monitor({ videosDir: pipeline.VIDEOS_DIR, videos: store.listVideos(), usageFn: storageGuard.usage }) });
+  }
+  // "Delete old videos": the owner confirms. Removes the newest five never, and never a video in progress.
+  if (method === 'POST' && p === '/api/videos/cleanup') {
+    const b = await readJson(req);
+    if (b.confirm !== true) return bad(res, 'Confirm before deleting old videos.', 400);
+    const old = storageGuard.manualCandidates(store.listVideos());
+    let freed = 0;
+    for (const v of old) {
+      freed += storageGuard.dirBytes(pipeline.videoDir(v.id));
+      pipeline.deleteArtifacts(v.id);
+      store.deleteVideo(v.id);
+    }
+    usageCache = null;
+    security.event('videos_cleanup', { ip: clientIp(req), videos: old.length });
+    return json(res, 200, { deleted: old.length, freedMb: Math.round(freed / (1024 * 1024)) });
+  }
   if (method === 'POST' && p === '/api/storage/cleanup') {
     const b = await readJson(req);
     if (b.confirm !== true) return bad(res, 'Confirm before deleting cloud files.', 400);
@@ -698,6 +731,16 @@ server.listen(PORT, () => {
     (body) => createJob(validateCreate(body)).id,
     (id, meta) => approveAndUpload(id, meta),
   );
+  // Storage check every 10 minutes: at 80% full, old videos that have a cloud or YouTube copy lose their local copy.
+  setInterval(() => {
+    try {
+      if (storageGuard.usage(pipeline.VIDEOS_DIR).usedPct < storageGuard.WARN_PCT) return;
+      const r = storageGuard.autoClean({ videosDir: pipeline.VIDEOS_DIR, videos: store.listVideos(), usageFn: storageGuard.usage, removeLocal: removeLocalVideo });
+      if (r.removed.length) console.log(`[storage] automatic cleanup removed ${r.removed.length} local video copies`);
+    } catch (e) {
+      console.error('[storage] automatic cleanup failed:', scrub(e.message));
+    }
+  }, 10 * 60 * 1000).unref();
   // Publishing scheduler: once a minute it confirms scheduled videos with YouTube and retries failed
   // uploads. It does nothing until YouTube is connected. YouTube itself makes a video public at its time.
   setInterval(() => {

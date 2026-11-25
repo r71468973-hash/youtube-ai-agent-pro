@@ -55,11 +55,13 @@
   /* --------------------------------------------------------------- loading */
   async function refreshVideos() {
     state.videos = (await api('GET', '/api/videos')).videos;
+    try { state.monitor = (await api('GET', '/api/storage/monitor')).monitor; } catch { state.monitor = null; } // optional panel
     schedulePoll();
   }
   async function loadAll() {
     const [ov, vids, keys, st] = await Promise.all([api('GET', '/api/overview'), api('GET', '/api/videos'), api('GET', '/api/keys'), api('GET', '/api/settings')]);
     Object.assign(state, { overview: ov, videos: vids.videos, keys: keys.keys, settings: st.settings });
+    try { state.monitor = (await api('GET', '/api/storage/monitor')).monitor; } catch { state.monitor = null; } // optional panel
     schedulePoll();
   }
   function schedulePoll() {
@@ -185,16 +187,61 @@
   }
   const statusLine = (k, v, ok) => h('div', { class: 'row' }, h('span', { class: `badge ${ok ? 'ok' : ''}` }, ok ? 'On' : 'Off'), h('span', {}, h('strong', {}, k), ' · ', v));
 
+  /* Storage monitor: total, used and free space, with a warning at 80% and a critical warning at 90%. */
+  function storageMonitor() {
+    const m = state.monitor;
+    if (!m) return null;
+    const warn = m.level === 'critical'
+      ? h('p', { class: 'notice err', role: 'alert' }, `Critical: server storage is ${m.usedPct}% full. New videos will be refused. Delete old videos now.`)
+      : m.level === 'warning'
+        ? h('p', { class: 'notice warn', role: 'status' }, `Warning: server storage is ${m.usedPct}% full. Old videos that have a cloud or YouTube copy are cleaned up automatically.`)
+        : null;
+    const serverOnly = m.serverOnlyOld ? h('p', { class: 'small muted' }, `${m.serverOnlyOld} old video(s) exist only on this server, so they are not deleted automatically. Delete them below if you no longer need them.`) : null;
+    const bulk = m.manualEligible
+      ? h('button', { class: 'btn danger', type: 'button', onclick: deleteOldVideos }, `Delete all old videos (${m.manualEligible})`)
+      : h('p', { class: 'small muted' }, 'No old videos to delete. The newest 5 videos and any video in progress are always kept.');
+    return h('div', { class: 'card stack', 'aria-label': 'Server storage' },
+      h('h3', {}, 'Server storage'),
+      h('progress', { max: 100, value: m.usedPct, 'aria-label': 'Share of server storage used' }),
+      h('p', { class: 'small' }, `${m.usedPct}% used · ${fmtSize(m.usedBytes)} used of ${fmtSize(m.totalBytes)} · ${fmtSize(m.freeBytes)} free`),
+      h('p', { class: 'small muted' }, `${m.videoCount} video(s) on this server use ${fmtSize(m.videoBytes)}.`),
+      warn, serverOnly, bulk);
+  }
+
+  async function deleteOldVideos() {
+    const m = state.monitor;
+    if (!confirm(`Delete ${m.manualEligible} old video(s)? Their files on this server and their cloud copies are permanently deleted. The newest 5 videos and videos in progress are kept. YouTube is not changed.`)) return;
+    try {
+      const r = await api('POST', '/api/videos/cleanup', { confirm: true });
+      toast(`Deleted ${r.deleted} video(s), freed ${r.freedMb} MB`);
+      await refreshVideos();
+      render();
+    } catch (e) { toast(e.message, 6000); }
+  }
+
+  async function deleteVideo(v) {
+    if (!confirm(`Delete "${v.title}" permanently? Its files on this server and its cloud copy are removed. This cannot be undone.`)) return;
+    try {
+      await api('DELETE', `/api/videos/${v.id}`);
+      await refreshVideos();
+      render();
+    } catch (e) { toast(e.message, 6000); }
+  }
+
   function viewLibrary() {
     if (!state.videos.length) return h('div', { class: 'card empty' }, h('p', {}, 'No videos yet.'), h('p', {}, h('button', { class: 'btn primary', type: 'button', onclick: () => { state.view = 'create'; render(); } }, 'Create your first video')));
-    return h('div', { class: 'stack' }, h('h2', {}, 'Videos'), h('div', { class: 'vgrid' }, state.videos.map((v) => {
+    return h('div', { class: 'stack' }, h('h2', {}, 'Videos'), storageMonitor(), h('div', { class: 'vgrid' }, state.videos.map((v) => {
       const thumb = h('div', { class: 'thumb' });
-      if (v.hasFile && v.status !== 'queued' && v.status !== 'generating') thumb.append(h('img', { src: `/api/videos/${v.id}/thumb`, alt: '', loading: 'lazy' })); else thumb.append(v.status === 'failed' ? 'Failed' : 'Working…');
-      return h('button', { class: 'card vcard', type: 'button', onclick: () => openVideo(v.id), 'aria-label': `Open ${v.title}` },
+      if (v.hasFile && v.status !== 'queued' && v.status !== 'generating') thumb.append(h('img', { src: `/api/videos/${v.id}/thumb`, alt: '', loading: 'lazy' }));
+      else thumb.append(v.status === 'failed' ? 'Failed' : v.localRemoved ? 'Saved in cloud' : 'Working…');
+      const active = ACTIVE.includes(v.status);
+      const open = h('button', { class: 'vopen', type: 'button', onclick: () => openVideo(v.id), 'aria-label': `Open ${v.title}` },
         thumb,
         h('div', {}, h('strong', {}, v.title)),
         h('div', { class: 'row' }, badge(v.status), h('span', { class: 'small muted' }, `${v.format === 'shorts' ? '9:16' : '16:9'} · ${v.language === 'hi' ? 'Hindi' : 'English'}${v.duration ? ' · ' + fmtDur(v.duration) : ''}`)),
-        ACTIVE.includes(v.status) ? h('div', {}, h('div', { class: 'progress' }, h('i', { style: `width:${Math.round((v.progress || 0) * 100)}%` })), h('p', { class: 'small muted' }, v.stage || '')) : null);
+        active ? h('div', {}, h('div', { class: 'progress' }, h('i', { style: `width:${Math.round((v.progress || 0) * 100)}%` })), h('p', { class: 'small muted' }, v.stage || '')) : null);
+      const del = h('button', { class: 'btn small danger', type: 'button', disabled: active, title: active ? 'Wait until this video finishes' : 'Delete this video', 'aria-label': `Delete ${v.title}`, onclick: () => deleteVideo(v) }, 'Delete');
+      return h('div', { class: 'card vcard' }, open, h('div', { class: 'row' }, h('span', { class: 'spacer' }), del));
     })));
   }
 
