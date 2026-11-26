@@ -105,3 +105,17 @@ video.player { width: 100%; max-height: 70dvh; aspect-ratio: 16/9; background: #
 .login .card { width: min(400px, 100%); display: grid; gap: 16px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Videos dashboard: upload bar, search, filters and sorting */
+.upload-bar { align-items: center; flex-wrap: wrap; }
+.library-controls { flex-wrap: wrap; align-items: stretch; }
+.library-controls input[type="search"] { flex: 1 1 220px; min-width: 0; padding: 9px 12px; border: 1px solid var(--line, #d8dce6); border-radius: 10px; font: inherit; }
+.library-controls select { flex: 0 1 180px; padding: 9px 10px; border: 1px solid var(--line, #d8dce6); border-radius: 10px; font: inherit; background: var(--card, #fff); }
+.vcard .small { overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .library-controls input[type="search"], .library-controls select { flex: 1 1 100%; }
+}
+
+.stats-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.stat { display: grid; gap: 2px; padding: 10px 12px; border-radius: 12px; background: var(--soft, #f3f4fb); }
+.stat strong { font-size: 1.25rem; }

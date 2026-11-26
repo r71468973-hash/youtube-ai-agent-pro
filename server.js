@@ -11,6 +11,7 @@ const youtube = require('./lib/youtube');
 const pipeline = require('./lib/pipeline');
 const disk = require('./lib/disk');
 const storageGuard = require('./lib/storage-guard');
+const uploads = require('./lib/uploads');
 const providers = require('./lib/providers');
 const animation = require('./lib/animation');
 const daily = require('./lib/daily');
@@ -88,9 +89,12 @@ const clientIp = (req) => security.clientIp(req);
 
 /* -------------------------------------------------------------- serializers */
 
+function fileBytes(v) {
+  try { return fs.statSync(path.join(pipeline.videoDir(v.id), 'video.mp4')).size; } catch (e) { return v.file ? v.file.bytes : null; }
+}
 function publicVideo(v) {
   const { story, scenes, ...rest } = v;
-  return { ...rest, storyPreview: String(story || '').slice(0, 160), sceneCount: (scenes || []).length, hasFile: fs.existsSync(path.join(pipeline.videoDir(v.id), 'video.mp4')), inCloud: !!v.cloud, cloudUrl: (v.cloud && v.cloud.url) || null };
+  return { ...rest, storyPreview: String(story || '').slice(0, 160), sceneCount: (scenes || []).length, hasFile: fs.existsSync(path.join(pipeline.videoDir(v.id), 'video.mp4')), sizeBytes: fileBytes(v), inCloud: !!v.cloud, cloudUrl: (v.cloud && v.cloud.url) || null };
 }
 const fullVideo = (v) => ({ ...publicVideo(v), story: v.story, scenes: v.scenes || [] });
 
@@ -144,6 +148,35 @@ function removeLocalVideo(v) {
   store.saveVideo(v);
   console.log(`[storage] removed the local copy of video ${v.id} (cloud or YouTube copy kept)`);
   return freed;
+}
+
+/**
+ * Records a finished upload as a video and starts the conversion in the background.
+ * The response comes back at once with status 'processing'; the Videos tab shows the result when it is ready.
+ */
+function completeUpload(res, uid, body) {
+  const meta = uploads.readMeta(DATA_DIR, uid);
+  if (meta.received !== meta.size) return bad(res, `Upload is incomplete: ${meta.received} of ${meta.size} bytes received.`, 409);
+  const id = uploads.newVideoId();
+  const title = String(body.title || '').trim().slice(0, 120) || meta.name.replace(/\.[^.]+$/, '').slice(0, 120);
+  const v = store.saveVideo({
+    id, title, status: 'processing', source: 'upload', mode: 'upload', story: '', scenes: [], language: 'en', format: 'long',
+    progress: 0.1, stage: 'Checking and converting the upload', warnings: [], error: null, createdAt: new Date().toISOString(),
+  });
+  json(res, 202, { video: publicVideo(v) });
+  setImmediate(() => finalizeUpload(uid, id, title));
+}
+
+async function finalizeUpload(uid, id, title) {
+  const update = (patch) => { const cur = store.getVideo(id); if (cur) store.saveVideo({ ...cur, ...patch }); };
+  try {
+    const r = await uploads.finishUpload({ dataDir: DATA_DIR, uid, videoId: id, videoDir: pipeline.videoDir, title });
+    update({ status: 'uploaded', format: r.file.height > r.file.width ? 'shorts' : 'long', duration: r.duration, file: r.file, progress: 1, stage: '', error: null });
+    console.log(`[upload] ${id} is ready (${r.file.conversion === 'copy' ? 'copied' : 'converted'} to MP4)`);
+  } catch (e) {
+    update({ status: 'failed', error: 'The upload could not be processed. Check the file and upload it again.', stage: '' });
+    console.error('[upload] processing failed:', scrub((e && e.stack) || String(e)));
+  }
 }
 
 function createJob(input) {
@@ -460,7 +493,7 @@ async function handleApi(req, res, url) {
     if (!Number.isInteger(days) || days < 1 || days > 3650) return bad(res, 'olderThanDays must be a whole number from 1 to 3650.', 400);
     const cutoff = Date.now() - days * 86400000;
     // Only videos saved to cloud, older than the cutoff, not mid-job, and not published to YouTube (kept for their record).
-    const old = store.listVideos().filter((v) => v.cloud && v.cloud.saved && !['queued', 'generating', 'uploading'].includes(v.status)
+    const old = store.listVideos().filter((v) => v.cloud && v.cloud.saved && !['queued', 'generating', 'uploading', 'processing'].includes(v.status)
       && !(v.youtube && v.youtube.videoId) && Date.parse(v.createdAt) < cutoff);
     for (const v of old) { pipeline.deleteArtifacts(v.id); store.deleteVideo(v.id); }
     usageCache = null;
@@ -539,7 +572,7 @@ async function handleApi(req, res, url) {
   if (method === 'POST' && p === '/api/account/erase') {
     const b = await readJson(req);
     if (b.confirm !== 'DELETE MY DATA') return bad(res, 'Type DELETE MY DATA to confirm. Nothing was deleted.', 400);
-    if (store.listVideos().some((v) => ['queued', 'generating', 'uploading'].includes(v.status))) return bad(res, 'Wait until the current video step finishes, then try again.', 409);
+    if (store.listVideos().some((v) => ['queued', 'generating', 'uploading', 'processing'].includes(v.status))) return bad(res, 'Wait until the current video step finishes, then try again.', 409);
     const videos = store.listVideos();
     for (const v of videos) { pipeline.deleteArtifacts(v.id); store.deleteVideo(v.id); }
     for (const t of store.listMusic()) { fs.rmSync(t.file, { force: true }); store.deleteMusic(t.id); }
@@ -573,6 +606,41 @@ async function handleApi(req, res, url) {
   }
 
   /* Videos */
+  // Owner uploads: chunked and resumable, up to 2 GB. Nothing here deletes a finished upload.
+  if (method === 'POST' && p === '/api/uploads') {
+    const b = await readJson(req);
+    return json(res, 200, uploads.startUpload(DATA_DIR, { name: b.name, size: b.size, freeBytes: storageGuard.usage(pipeline.VIDEOS_DIR).freeBytes }));
+  }
+  const up = p.match(/^\/api\/uploads\/([a-f0-9]{24})(\/chunk|\/complete)?$/);
+  if (up) {
+    const uid = up[1];
+    if (method === 'GET' && !up[2]) return json(res, 200, uploads.uploadStatus(DATA_DIR, uid));
+    if (method === 'DELETE' && !up[2]) { uploads.discardUpload(DATA_DIR, uid); return json(res, 200, { ok: true }); }
+    if (method === 'PUT' && up[2] === '/chunk') {
+      try {
+        return json(res, 200, await uploads.receiveChunk(DATA_DIR, uid, Number(url.searchParams.get('offset')), Number(req.headers['content-length']), req));
+      } catch (e) {
+        if (e.received !== undefined) return json(res, 409, { error: e.message, received: e.received });
+        throw e;
+      }
+    }
+    if (method === 'POST' && up[2] === '/complete') return completeUpload(res, uid, await readJson(req));
+  }
+  // Owner statistics. The app has one owner login, so this is the owner's private view (the API needs sign-in).
+  if (method === 'GET' && p === '/api/admin/stats') {
+    const all = store.listVideos();
+    const count = (fn) => all.filter(fn).length;
+    const usage = storageGuard.usage(pipeline.VIDEOS_DIR);
+    return json(res, 200, {
+      accounts: 1,
+      generatedVideos: count((v) => v.source !== 'upload' && v.status === 'published'),
+      generatedTotal: count((v) => v.source !== 'upload'),
+      uploadedVideos: count((v) => v.source === 'upload'),
+      generationErrors: count((v) => v.source !== 'upload' && v.status === 'failed'),
+      uploadErrors: count((v) => v.source === 'upload' && v.status === 'failed'),
+      storage: { usedPct: usage.usedPct, usedBytes: usage.usedBytes, freeBytes: usage.freeBytes, totalBytes: usage.totalBytes, level: storageGuard.levelFor(usage.usedPct) },
+    });
+  }
   if (method === 'GET' && p === '/api/videos') return json(res, 200, { videos: store.listVideos().map(publicVideo) });
   // Publishing queue: scheduled, published and failed videos, in publish-time order (India time shown by the dashboard).
   if (method === 'GET' && p === '/api/schedule') {
@@ -608,7 +676,7 @@ async function handleApi(req, res, url) {
 
     if (!action && method === 'GET') return json(res, 200, { video: fullVideo(v) });
     if (!action && method === 'DELETE') {
-      if (['queued', 'generating', 'uploading'].includes(v.status)) return bad(res, 'Wait until the current step finishes.', 409);
+      if (['queued', 'generating', 'uploading', 'processing'].includes(v.status)) return bad(res, 'Wait until the current step finishes.', 409);
       pipeline.deleteArtifacts(v.id);
       store.deleteVideo(v.id);
       return json(res, 200, { ok: true });
@@ -646,6 +714,7 @@ async function handleApi(req, res, url) {
     }
 
     if (action === 'retry' && method === 'POST') {
+      if (v.source === 'upload') return bad(res, 'Uploaded videos cannot be regenerated. Upload the file again instead.', 409);
       if (!['failed', 'ready'].includes(v.status)) return bad(res, 'This video cannot be regenerated right now.', 409);
       Object.assign(v, { status: 'queued', progress: 0, stage: 'Queued', error: null, approval: null, warnings: [] });
       store.saveVideo(v);
@@ -662,6 +731,7 @@ async function handleApi(req, res, url) {
 
     if (action === 'approve' && method === 'POST') {
       if (v.youtube && v.youtube.videoId) return bad(res, 'Already uploaded to YouTube.', 409);
+      if (v.source === 'upload') return bad(res, 'Uploaded videos cannot be published from here yet. Make the video in the Create tab to publish it.', 409);
       if (!['ready', 'failed'].includes(v.status)) return bad(res, 'Only videos awaiting approval or failed uploads can be approved.', 409);
       const yt = youtube.status();
       if (!yt.connected) return bad(res, 'Connect your YouTube account first.', 409);
@@ -734,6 +804,7 @@ server.listen(PORT, () => {
   // Storage check every 10 minutes: at 80% full, old videos that have a cloud or YouTube copy lose their local copy.
   setInterval(() => {
     try {
+      uploads.cleanupStaleUploads(DATA_DIR); // half-finished uploads older than 24 hours
       if (storageGuard.usage(pipeline.VIDEOS_DIR).usedPct < storageGuard.WARN_PCT) return;
       const r = storageGuard.autoClean({ videosDir: pipeline.VIDEOS_DIR, videos: store.listVideos(), usageFn: storageGuard.usage, removeLocal: removeLocalVideo });
       if (r.removed.length) console.log(`[storage] automatic cleanup removed ${r.removed.length} local video copies`);

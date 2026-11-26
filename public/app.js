@@ -42,10 +42,11 @@
     return data;
   }
 
-  const ACTIVE = ['queued', 'generating', 'uploading'];
+  const ACTIVE = ['queued', 'generating', 'uploading', 'processing'];
   const STATUS = {
     queued: ['Queued', 'brand'], generating: ['Generating', 'brand'], ready: ['Awaiting your approval', 'warn'],
     uploading: ['Uploading to YouTube', 'brand'], scheduled: ['Scheduled', 'brand'], published: ['Published', 'ok'], failed: ['Failed', 'err'], rejected: ['Rejected', ''],
+    processing: ['Converting upload', 'brand'], uploaded: ['Uploaded', 'ok'],
   };
   const badge = (s) => { const [t, c] = STATUS[s] || [s, '']; return h('span', { class: `badge ${c}` }, t); };
   const fmtDur = (s) => (s ? `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}` : '–');
@@ -56,12 +57,14 @@
   async function refreshVideos() {
     state.videos = (await api('GET', '/api/videos')).videos;
     try { state.monitor = (await api('GET', '/api/storage/monitor')).monitor; } catch { state.monitor = null; } // optional panel
+    try { state.stats = await api('GET', '/api/admin/stats'); } catch { state.stats = null; } // owner statistics, optional
     schedulePoll();
   }
   async function loadAll() {
     const [ov, vids, keys, st] = await Promise.all([api('GET', '/api/overview'), api('GET', '/api/videos'), api('GET', '/api/keys'), api('GET', '/api/settings')]);
     Object.assign(state, { overview: ov, videos: vids.videos, keys: keys.keys, settings: st.settings });
     try { state.monitor = (await api('GET', '/api/storage/monitor')).monitor; } catch { state.monitor = null; } // optional panel
+    try { state.stats = await api('GET', '/api/admin/stats'); } catch { state.stats = null; } // owner statistics, optional
     schedulePoll();
   }
   function schedulePoll() {
@@ -228,21 +231,195 @@
     } catch (e) { toast(e.message, 6000); }
   }
 
+  /* ---- Owner uploads (chunked, resumable, up to 2 GB) ---- */
+  const UPLOAD_CHUNK = 8 * 1048576;
+  const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function sendChunk(uid, offset, blob, u) {
+    return new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      u.xhr = xhr;
+      xhr.open('PUT', `/api/uploads/${uid}/chunk?offset=${offset}`);
+      xhr.setRequestHeader('content-type', 'application/octet-stream');
+      xhr.setRequestHeader('x-csrf-token', state.csrf || '');
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable) { u.pct = ((offset + e.loaded) / u.size) * 100; u.text = `Uploading ${fmtSize(offset + e.loaded)} of ${fmtSize(u.size)}`; paintUpload(); } };
+      xhr.onload = () => { let data = {}; try { data = JSON.parse(xhr.responseText); } catch (e) { /* not JSON */ } resolve({ status: xhr.status, data }); };
+      xhr.onerror = () => resolve({ status: 0, data: {} });
+      xhr.onabort = () => resolve({ status: 0, data: { error: 'cancelled' } });
+      xhr.send(blob);
+    });
+  }
+
+  async function uploadFile(file) {
+    if (state.upload && !state.upload.done) { toast('Wait for the current upload to finish.'); return; }
+    const u = { name: file.name, size: file.size, pct: 0, text: 'Starting…', done: false, cancelled: false, uid: null, xhr: null };
+    state.upload = u;
+    paintUpload();
+    try {
+      const init = await api('POST', '/api/uploads', { name: file.name, size: file.size });
+      u.uid = init.uid;
+      let offset = init.received;
+      while (offset < file.size && !u.cancelled) {
+        const end = Math.min(offset + UPLOAD_CHUNK, file.size);
+        const r = await sendChunk(u.uid, offset, file.slice(offset, end), u);
+        if (u.cancelled) break;
+        if (r.status === 200) offset = end;
+        else if (r.status === 409 && typeof r.data.received === 'number') offset = r.data.received; // resume where the server is
+        else {
+          u.failures = (u.failures || 0) + 1;
+          if (u.failures > 5) throw new Error(r.data.error || 'The connection kept failing. Choose the file again to continue.');
+          u.text = `Connection problem. Retrying (${u.failures} of 5)…`;
+          paintUpload();
+          await sleepMs(1000 * u.failures * u.failures);
+          continue;
+        }
+        u.failures = 0;
+      }
+      if (u.cancelled) {
+        if (u.uid) await api('DELETE', `/api/uploads/${u.uid}`).catch(() => {});
+        u.text = 'Upload cancelled. Nothing was kept.';
+        u.done = true; paintUpload(); return;
+      }
+      u.text = 'Upload complete. Converting to a playable MP4…';
+      u.pct = 100;
+      paintUpload();
+      await api('POST', `/api/uploads/${u.uid}/complete`, { title: file.name.replace(/\.[^.]+$/, '') });
+      u.done = true;
+      u.text = 'Received. It will appear in the list when it is ready.';
+      paintUpload();
+      toast('Upload received. Converting…');
+      await refreshVideos();
+      render();
+    } catch (e) {
+      u.done = true;
+      u.text = e.message || 'Upload failed.';
+      toast(u.text, 7000);
+      paintUpload();
+    }
+  }
+
+  function cancelUpload() {
+    const u = state.upload;
+    if (!u || u.done) return;
+    u.cancelled = true;
+    if (u.xhr) u.xhr.abort();
+    u.text = 'Cancelling…';
+    paintUpload();
+  }
+
+  function uploadBar() {
+    const input = h('input', { type: 'file', accept: 'video/*,.mp4,.mov,.avi,.mkv,.webm,.m4v,.3gp,.mpeg,.mpg', hidden: true, 'aria-label': 'Choose a video file to upload', onchange: (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) uploadFile(f); } });
+    return h('div', { class: 'row upload-bar' }, input,
+      h('button', { class: 'btn primary', type: 'button', onclick: () => input.click() }, 'Upload video'),
+      h('span', { class: 'small muted' }, 'MP4, MOV, AVI, MKV or WebM, up to 2 GB.'));
+  }
+
+  /* Progress panel. Repainted in place so it keeps working while the upload runs. */
+  function paintUpload(target) {
+    const el = target || document.getElementById('upload-panel');
+    if (!el) return;
+    const u = state.upload;
+    el.replaceChildren();
+    if (!u) return;
+    el.append(
+      h('div', { class: 'card stack', role: 'status' },
+        h('strong', {}, u.name),
+        h('progress', { max: 100, value: Math.round(u.pct || 0), 'aria-label': 'Upload progress' }),
+        h('p', { class: 'small muted' }, u.text || ''),
+        u.done ? null : h('button', { class: 'btn small danger', type: 'button', onclick: cancelUpload }, 'Cancel upload')));
+  }
+
+  /* ---- Share: opens the owner's file link. The link works only for a signed-in owner. ---- */
+  async function shareVideo(v) {
+    const url = new URL(`/api/videos/${v.id}/file`, location.origin).href;
+    try {
+      if (navigator.share) { await navigator.share({ title: v.title, url }); return; }
+      await navigator.clipboard.writeText(url);
+      toast('Link copied. It opens only when you are signed in to this studio.', 5000);
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      toast('Could not share here. Open the video and copy the link from the address bar.', 6000);
+    }
+  }
+
+  /* ---- Videos dashboard: search, filter, sort ---- */
+  const LIBRARY_FILTERS = [['all', 'All videos'], ['generated', 'Generated'], ['uploaded', 'Uploaded'], ['processing', 'Converting'], ['ready', 'Awaiting approval'], ['published', 'Published'], ['failed', 'Failed']];
+  const LIBRARY_SORTS = [['newest', 'Newest first'], ['oldest', 'Oldest first'], ['title', 'Title A–Z'], ['largest', 'Largest file'], ['longest', 'Longest']];
+
+  function visibleVideos() {
+    const f = state.libFilter || { q: '', status: 'all', sort: 'newest' };
+    const q = (f.q || '').trim().toLowerCase();
+    let list = state.videos.filter((v) => {
+      if (q && !String(v.title || '').toLowerCase().includes(q)) return false;
+      if (f.status === 'all') return true;
+      if (f.status === 'generated') return v.source !== 'upload';
+      if (f.status === 'uploaded') return v.source === 'upload';
+      return v.status === f.status;
+    });
+    const by = {
+      newest: (a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')),
+      oldest: (a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')),
+      title: (a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'en'),
+      largest: (a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0),
+      longest: (a, b) => (b.duration || 0) - (a.duration || 0),
+    };
+    return list.sort(by[f.sort] || by.newest);
+  }
+
+  function videoCard(v) {
+    const thumb = h('div', { class: 'thumb' });
+    if (v.hasFile && v.status !== 'queued' && v.status !== 'generating') thumb.append(h('img', { src: `/api/videos/${v.id}/thumb`, alt: '', loading: 'lazy' }));
+    else thumb.append(v.status === 'failed' ? 'Failed' : v.localRemoved ? 'Saved in cloud' : v.status === 'processing' ? 'Converting…' : 'Working…');
+    const active = ACTIVE.includes(v.status);
+    const label = v.file ? String(v.file.originalExt || '').toUpperCase() : (v.format === 'shorts' ? '9:16' : '16:9');
+    const size = v.sizeBytes ? fmtSize(v.sizeBytes) : (v.file && v.file.bytes ? fmtSize(v.file.bytes) : '–');
+    const date = v.createdAt ? new Date(v.createdAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+    const open = h('button', { class: 'vopen', type: 'button', onclick: () => openVideo(v.id), 'aria-label': `Open ${v.title}` },
+      thumb,
+      h('div', {}, h('strong', {}, v.title)),
+      h('div', { class: 'row' }, badge(v.status), h('span', { class: 'small muted' }, `${v.source === 'upload' ? 'Uploaded' : 'Generated'} · ${label}`)),
+      h('div', { class: 'small muted' }, `${fmtDur(v.duration)} · ${size}${date ? ' · ' + date : ''}`),
+      active ? h('div', {}, h('div', { class: 'progress' }, h('i', { style: `width:${Math.round((v.progress || 0) * 100)}%` })), h('p', { class: 'small muted' }, v.stage || '')) : null);
+    const del = h('button', { class: 'btn small danger', type: 'button', disabled: active, title: active ? 'Wait until this video finishes' : 'Delete this video', 'aria-label': `Delete ${v.title}`, onclick: () => deleteVideo(v) }, 'Delete');
+    return h('div', { class: 'card vcard' }, open, h('div', { class: 'row' }, h('span', { class: 'spacer' }), del));
+  }
+
+  /* Owner statistics: visible only after sign-in (the stats API is behind the owner login). */
+  function ownerStats() {
+    const st = state.stats;
+    if (!st) return null;
+    const cell = (label, value) => h('div', { class: 'stat' }, h('strong', {}, String(value)), h('span', { class: 'small muted' }, label));
+    return h('div', { class: 'card stack', 'aria-label': 'Owner statistics' },
+      h('h3', {}, 'Owner statistics (private)'),
+      h('div', { class: 'stats-grid' },
+        cell('Accounts (single owner login)', st.accounts),
+        cell('Generated videos', st.generatedTotal),
+        cell('Uploaded videos', st.uploadedVideos),
+        cell('Generation errors', st.generationErrors),
+        cell('Upload errors', st.uploadErrors),
+        cell(`Storage used (${st.storage.usedPct}%)`, fmtSize(st.storage.usedBytes))));
+  }
+
   function viewLibrary() {
-    if (!state.videos.length) return h('div', { class: 'card empty' }, h('p', {}, 'No videos yet.'), h('p', {}, h('button', { class: 'btn primary', type: 'button', onclick: () => { state.view = 'create'; render(); } }, 'Create your first video')));
-    return h('div', { class: 'stack' }, h('h2', {}, 'Videos'), storageMonitor(), h('div', { class: 'vgrid' }, state.videos.map((v) => {
-      const thumb = h('div', { class: 'thumb' });
-      if (v.hasFile && v.status !== 'queued' && v.status !== 'generating') thumb.append(h('img', { src: `/api/videos/${v.id}/thumb`, alt: '', loading: 'lazy' }));
-      else thumb.append(v.status === 'failed' ? 'Failed' : v.localRemoved ? 'Saved in cloud' : 'Working…');
-      const active = ACTIVE.includes(v.status);
-      const open = h('button', { class: 'vopen', type: 'button', onclick: () => openVideo(v.id), 'aria-label': `Open ${v.title}` },
-        thumb,
-        h('div', {}, h('strong', {}, v.title)),
-        h('div', { class: 'row' }, badge(v.status), h('span', { class: 'small muted' }, `${v.format === 'shorts' ? '9:16' : '16:9'} · ${v.language === 'hi' ? 'Hindi' : 'English'}${v.duration ? ' · ' + fmtDur(v.duration) : ''}`)),
-        active ? h('div', {}, h('div', { class: 'progress' }, h('i', { style: `width:${Math.round((v.progress || 0) * 100)}%` })), h('p', { class: 'small muted' }, v.stage || '')) : null);
-      const del = h('button', { class: 'btn small danger', type: 'button', disabled: active, title: active ? 'Wait until this video finishes' : 'Delete this video', 'aria-label': `Delete ${v.title}`, onclick: () => deleteVideo(v) }, 'Delete');
-      return h('div', { class: 'card vcard' }, open, h('div', { class: 'row' }, h('span', { class: 'spacer' }), del));
-    })));
+    const f = state.libFilter || (state.libFilter = { q: '', status: 'all', sort: 'newest' });
+    const grid = h('div', { class: 'vgrid' });
+    const paintGrid = () => {
+      const list = visibleVideos();
+      grid.replaceChildren(...list.map(videoCard));
+      if (!list.length) grid.append(h('p', { class: 'card empty small muted' }, state.videos.length ? 'No videos match this search or filter.' : 'No videos yet.'));
+    };
+    const search = h('input', { type: 'search', placeholder: 'Search by title', value: f.q, 'aria-label': 'Search videos', oninput: (e) => { f.q = e.target.value; paintGrid(); } });
+    const filter = h('select', { 'aria-label': 'Filter videos', onchange: (e) => { f.status = e.target.value; paintGrid(); } },
+      LIBRARY_FILTERS.map(([val, text]) => h('option', { value: val, selected: f.status === val }, text)));
+    const sort = h('select', { 'aria-label': 'Sort videos', onchange: (e) => { f.sort = e.target.value; paintGrid(); } },
+      LIBRARY_SORTS.map(([val, text]) => h('option', { value: val, selected: f.sort === val }, text)));
+    paintGrid();
+    const controls = h('div', { class: 'row library-controls' }, search, filter, sort);
+    const panel = h('div', { id: 'upload-panel' });
+    paintUpload(panel);
+    const top = [uploadBar(), panel, storageMonitor(), ownerStats()];
+    if (!state.videos.length) return h('div', { class: 'stack' }, h('h2', {}, 'Videos'), ...top, grid, h('p', { class: 'small muted' }, 'Create your first video from the Create tab, or upload one.'));
+    return h('div', { class: 'stack' }, h('h2', {}, 'Videos'), ...top, controls, grid);
   }
 
   /* -------------------------------------------------------------- settings */
@@ -395,7 +572,8 @@
     const yt = state.overview.youtube;
     const body = [];
     body.push(h('div', { class: 'row' }, h('h2', {}, v.title), h('span', { class: 'spacer' }), h('button', { class: 'btn small', type: 'button', onclick: closeModal }, 'Close')));
-    body.push(h('div', { class: 'row' }, badge(v.status), h('span', { class: 'small muted' }, `${v.format === 'shorts' ? 'Short 9:16' : 'Long 16:9'} · ${v.language === 'hi' ? 'Hindi' : 'English'} · ${fmtDur(v.duration)} · ${fmtSize(v.size)}`)));
+    body.push(h('div', { class: 'row' }, badge(v.status), h('span', { class: 'small muted' }, `${v.format === 'shorts' ? 'Short 9:16' : 'Long 16:9'} · ${v.language === 'hi' ? 'Hindi' : 'English'} · ${fmtDur(v.duration)} · ${fmtSize(v.sizeBytes)}`)));
+    if (v.hasFile) body.push(h('div', { class: 'row' }, h('a', { class: 'btn small', href: `/api/videos/${v.id}/file?download=1`, download: '' }, 'Download'), h('button', { class: 'btn small', type: 'button', onclick: () => shareVideo(v) }, 'Share')));
     if (v.error) body.push(h('p', { class: 'notice err' }, v.error));
     for (const w of v.warnings || []) body.push(h('p', { class: 'notice warn' }, w));
     if (ACTIVE.includes(v.status)) body.push(h('div', {}, h('div', { class: 'progress' }, h('i', { style: `width:${Math.round((v.progress || 0) * 100)}%` })), h('p', { class: 'small muted', 'data-stage': true }, v.stage || '')));

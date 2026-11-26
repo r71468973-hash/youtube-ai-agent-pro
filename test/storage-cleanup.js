@@ -149,5 +149,16 @@ const videos = [
   ok('the monitor reports usage, level and what cleanup could remove');
 }
 
+// 10. Uploaded videos are the owner's own files: no cleanup rule may remove them.
+{
+  const up = { id: 'ff0001', title: 'My upload', status: 'uploaded', source: 'upload', createdAt: '2026-01-01T10:00:00.000Z', cloud: { saved: true } };
+  const others = [2, 3, 4, 5, 6, 7].map((n) => mk(n, 'published', cloud));
+  const all = [up, ...others];
+  assert.ok(!g.autoCandidates(all).some((v) => v.id === 'ff0001'));
+  assert.ok(!g.manualCandidates(all).some((v) => v.id === 'ff0001'));
+  assert.ok(!g.serverOnlyOld(all).some((v) => v.id === 'ff0001'));
+  ok('uploaded videos are never candidates for any cleanup');
+}
+
 fs.rmSync(root, { recursive: true, force: true });
-console.log('\n9 storage cleanup checks passed');
+console.log('\n10 storage cleanup checks passed');
