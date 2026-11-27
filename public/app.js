@@ -194,11 +194,10 @@
   function storageMonitor() {
     const m = state.monitor;
     if (!m) return null;
-    const warn = m.level === 'critical'
-      ? h('p', { class: 'notice err', role: 'alert' }, `Critical: server storage is ${m.usedPct}% full. New videos will be refused. Delete old videos now.`)
-      : m.level === 'warning'
-        ? h('p', { class: 'notice warn', role: 'status' }, `Warning: server storage is ${m.usedPct}% full. Old videos that have a cloud or YouTube copy are cleaned up automatically.`)
-        : null;
+    const alertClass = m.level === 'critical' ? 'notice err' : m.level === 'warning' ? 'notice warn' : 'notice';
+    const warn = m.alert ? h('p', { class: alertClass, role: m.level === 'critical' ? 'alert' : 'status' }, m.alert) : null;
+    const temp = m.temporaryBytes ? h('p', { class: 'small muted' }, `Temporary render files: ${fmtSize(m.temporaryBytes)} (removed automatically after each video).`) : null;
+    const orphan = m.orphans && m.orphans.count ? h('p', { class: 'small muted' }, `${m.orphans.count} folder(s) on the server have no record in the app (${fmtSize(m.orphans.bytes)}). They are kept for you to review.`) : null;
     const serverOnly = m.serverOnlyOld ? h('p', { class: 'small muted' }, `${m.serverOnlyOld} old video(s) exist only on this server, so they are not deleted automatically. Delete them below if you no longer need them.`) : null;
     const bulk = m.manualEligible
       ? h('button', { class: 'btn danger', type: 'button', onclick: deleteOldVideos }, `Delete all old videos (${m.manualEligible})`)
@@ -208,7 +207,7 @@
       h('progress', { max: 100, value: m.usedPct, 'aria-label': 'Share of server storage used' }),
       h('p', { class: 'small' }, `${m.usedPct}% used · ${fmtSize(m.usedBytes)} used of ${fmtSize(m.totalBytes)} · ${fmtSize(m.freeBytes)} free`),
       h('p', { class: 'small muted' }, `${m.videoCount} video(s) on this server use ${fmtSize(m.videoBytes)}.`),
-      warn, serverOnly, bulk);
+      warn, temp, orphan, serverOnly, bulk);
   }
 
   async function deleteOldVideos() {
@@ -397,7 +396,9 @@
         cell('Uploaded videos', st.uploadedVideos),
         cell('Generation errors', st.generationErrors),
         cell('Upload errors', st.uploadErrors),
-        cell(`Storage used (${st.storage.usedPct}%)`, fmtSize(st.storage.usedBytes))));
+        cell('Storage total', fmtSize(st.storage.totalBytes)),
+        cell(`Storage used (${st.storage.usedPct}%)`, fmtSize(st.storage.usedBytes)),
+        cell('Storage free', fmtSize(st.storage.freeBytes))));
   }
 
   function viewLibrary() {

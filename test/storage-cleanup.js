@@ -25,7 +25,9 @@ const usageWithFree = (freeBlocks) => (d) => g.usage(d, fakeStatfs(freeBlocks));
   assert.strictEqual(u.totalBytes, 4096000000);
   assert.strictEqual(u.freeBytes, 409600000);
   assert.strictEqual(u.usedPct, 90);
-  assert.strictEqual(g.levelFor(79.9), 'ok');
+  assert.strictEqual(g.levelFor(69.9), 'ok');
+  assert.strictEqual(g.levelFor(70), 'notice');
+  assert.strictEqual(g.levelFor(79.9), 'notice');
   assert.strictEqual(g.levelFor(80), 'warning');
   assert.strictEqual(g.levelFor(89.9), 'warning');
   assert.strictEqual(g.levelFor(90), 'critical');
@@ -120,7 +122,7 @@ const videos = [
   assert.throws(() => g.ensureRoomForJob({
     videosDir, videos, usageFn: usageWithFree(20000), // about 82 MB free, 98% used
     removeLocal: (v) => { removedIds.push(v.id); return 0; },
-  }), (e) => e.code === 507 && /storage is full/.test(e.message) && /Videos tab/.test(e.message));
+  }), (e) => e.code === 507 && /storage is (critically )?full/.test(e.message) && /Videos tab/.test(e.message));
   assert.deepStrictEqual(removedIds, ['aa01'], 'cleanup ran before the refusal');
   ok('a new video is refused with a clear 507 message after cleanup, when space is still short');
 }
@@ -160,5 +162,44 @@ const videos = [
   ok('uploaded videos are never candidates for any cleanup');
 }
 
+// 11. Alerts at 70, 80 and 90 percent; generation is refused at 90% even when some space is left.
+{
+  assert.strictEqual(g.alertFor(65), null);
+  assert.match(g.alertFor(70), /Notice/);
+  assert.match(g.alertFor(85), /Warning/);
+  assert.match(g.alertFor(93), /Critical/);
+  const refused = (() => { try { g.ensureRoomForJob({ videosDir, videos: [], usageFn: usageWithFree(40000), removeLocal: () => 0 }); return null; } catch (e) { return e; } })();
+  assert.ok(refused && refused.code === 507 && /critically full/.test(refused.message), 'critical storage refuses new generation');
+  ok('alerts appear at 70%, 80% and 90%; new generation is refused when critically full');
+}
+
+// 12. Temporary files: removed for finished videos; kept for active ones; saved files and orphans are never deleted.
+{
+  const dir = (id) => path.join(videosDir, id);
+  const finished = 'cc0001';
+  const running = 'cc0002';
+  const orphan = 'cc0003';
+  for (const id of [finished, running, orphan]) fs.mkdirSync(path.join(dir(id), 'work'), { recursive: true });
+  fs.writeFileSync(path.join(dir(finished), 'work', 'line_1.wav'), Buffer.alloc(1000, 1));
+  fs.writeFileSync(path.join(dir(finished), 'video.mp4'), Buffer.alloc(500, 1));
+  fs.writeFileSync(path.join(dir(finished), 'render.tmp.mp4'), Buffer.alloc(700, 1));
+  fs.writeFileSync(path.join(dir(running), 'work', 'live.wav'), Buffer.alloc(300, 1));
+  fs.writeFileSync(path.join(dir(orphan), 'video.mp4'), Buffer.alloc(900, 1));
+  const vids = [
+    { id: finished, status: 'published', createdAt: '2026-11-01T00:00:00Z' },
+    { id: running, status: 'generating', createdAt: '2026-11-02T00:00:00Z' },
+  ];
+  const report = g.orphanReport({ videosDir, videos: vids });
+  assert.ok(report.ids.includes(orphan) && !report.ids.includes(finished) && !report.ids.includes(running), "orphans listed; known videos are not");
+  const freed = g.cleanTemporary({ videosDir, videos: vids });
+  assert.ok(freed >= 1700, 'work folder and temp file freed');
+  assert.ok(!fs.existsSync(path.join(dir(finished), 'work')), 'finished video work folder removed');
+  assert.ok(!fs.existsSync(path.join(dir(finished), 'render.tmp.mp4')), 'temporary render file removed');
+  assert.ok(fs.existsSync(path.join(dir(finished), 'video.mp4')), 'saved video kept');
+  assert.ok(fs.existsSync(path.join(dir(running), 'work', 'live.wav')), 'running job files kept');
+  assert.ok(fs.existsSync(path.join(dir(orphan), 'video.mp4')), 'orphan video is reported, never deleted');
+  ok('temporary files are removed safely; running jobs, saved videos and orphans are never deleted');
+}
+
 fs.rmSync(root, { recursive: true, force: true });
-console.log('\n10 storage cleanup checks passed');
+console.log('\n12 storage cleanup checks passed');

@@ -36,6 +36,9 @@ store.init();
 // Temporary files left by jobs that were stopped or failed before the cleanup fix are removed now.
 {
   const freedMb = pipeline.sweepOrphanWork();
+  const tempFreed = storageGuard.cleanTemporary({ videosDir: pipeline.VIDEOS_DIR, videos: store.listVideos() });
+  const staleUploads = uploads.cleanupStaleUploads(DATA_DIR);
+  console.log(`[startup] temporary files removed: ${Math.round(tempFreed / (1024 * 1024))} MB, stale uploads removed: ${staleUploads}`);
   console.log(`[startup] temporary files cleared: ${freedMb} MB. Free space on data volume: ${disk.freeMb(DATA_DIR)} MB`);
 }
 
@@ -638,7 +641,7 @@ async function handleApi(req, res, url) {
       uploadedVideos: count((v) => v.source === 'upload'),
       generationErrors: count((v) => v.source !== 'upload' && v.status === 'failed'),
       uploadErrors: count((v) => v.source === 'upload' && v.status === 'failed'),
-      storage: { usedPct: usage.usedPct, usedBytes: usage.usedBytes, freeBytes: usage.freeBytes, totalBytes: usage.totalBytes, level: storageGuard.levelFor(usage.usedPct) },
+      storage: { usedPct: usage.usedPct, usedBytes: usage.usedBytes, freeBytes: usage.freeBytes, totalBytes: usage.totalBytes, level: storageGuard.levelFor(usage.usedPct), alert: storageGuard.alertFor(usage.usedPct), temporaryBytes: storageGuard.monitor({ videosDir: pipeline.VIDEOS_DIR, videos: all, usageFn: storageGuard.usage }).temporaryBytes, orphans: storageGuard.orphanReport({ videosDir: pipeline.VIDEOS_DIR, videos: all }) },
     });
   }
   if (method === 'GET' && p === '/api/videos') return json(res, 200, { videos: store.listVideos().map(publicVideo) });
@@ -802,10 +805,18 @@ server.listen(PORT, () => {
     (id, meta) => approveAndUpload(id, meta),
   );
   // Storage check every 10 minutes: at 80% full, old videos that have a cloud or YouTube copy lose their local copy.
+  let lastAlertLevel = 'ok';
   setInterval(() => {
     try {
       uploads.cleanupStaleUploads(DATA_DIR); // half-finished uploads older than 24 hours
-      if (storageGuard.usage(pipeline.VIDEOS_DIR).usedPct < storageGuard.WARN_PCT) return;
+      storageGuard.cleanTemporary({ videosDir: pipeline.VIDEOS_DIR, videos: store.listVideos() }); // finished work folders
+      const pct = storageGuard.usage(pipeline.VIDEOS_DIR).usedPct;
+      const level = storageGuard.levelFor(pct);
+      if (level !== lastAlertLevel) { // log once per change of level, not on every check
+        if (storageGuard.alertFor(pct)) console.warn(`[storage] ${storageGuard.alertFor(pct)}`);
+        lastAlertLevel = level;
+      }
+      if (pct < storageGuard.WARN_PCT) return;
       const r = storageGuard.autoClean({ videosDir: pipeline.VIDEOS_DIR, videos: store.listVideos(), usageFn: storageGuard.usage, removeLocal: removeLocalVideo });
       if (r.removed.length) console.log(`[storage] automatic cleanup removed ${r.removed.length} local video copies`);
     } catch (e) {
