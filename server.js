@@ -11,6 +11,7 @@ const youtube = require('./lib/youtube');
 const pipeline = require('./lib/pipeline');
 const disk = require('./lib/disk');
 const storageGuard = require('./lib/storage-guard');
+const storageReport = require('./lib/storage-report');
 const uploads = require('./lib/uploads');
 const providers = require('./lib/providers');
 const animation = require('./lib/animation');
@@ -473,6 +474,11 @@ async function handleApi(req, res, url) {
   // Storage monitor for the Videos tab: total, used and free space, the warning level, and what cleanup could remove.
   if (method === 'GET' && p === '/api/storage/monitor') {
     return json(res, 200, { monitor: storageGuard.monitor({ videosDir: pipeline.VIDEOS_DIR, videos: store.listVideos(), usageFn: storageGuard.usage }) });
+  }
+  // Read-only admin storage report: sizes, counts and ids only. It deletes, writes and moves nothing.
+  // Covered by the owner session check above (every /api route except sign-in needs it).
+  if (method === 'GET' && p === '/api/storage/report') {
+    return json(res, 200, { report: storageReport.build({ videosDir: pipeline.VIDEOS_DIR, videos: store.listVideos() }) });
   }
   // "Delete old videos": the owner confirms. Removes the newest five never, and never a video in progress.
   if (method === 'POST' && p === '/api/videos/cleanup') {
